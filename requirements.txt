@@ -93,3 +93,5 @@ urllib3==2.7.0
 python-docx==1.1.0
 channels==4.1.0
 daphne==4.1.2
+phonemizer==3.2.1
+google-genai==1.30.0
