@@ -75,14 +75,24 @@ class CompleteFocusScriptView(APIView):
             return Response(FocusScriptSerializer(focus_script).data)
 
         # ── Legacy path ──
+        # float() used to be unguarded (audit H13): a non-numeric value
+        # raised ValueError -> 500. Now validated -> 400, range 0-100.
         post_error_rate = request.data.get('post_error_rate')
         if post_error_rate is None:
             return Response(
                 {'error': 'session_id or post_error_rate is required'}, status=400
             )
+        try:
+            post_error_rate = float(post_error_rate)
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'post_error_rate must be a number'}, status=400)
+        if not 0 <= post_error_rate <= 100:
+            return Response(
+                {'error': 'post_error_rate must be between 0 and 100'}, status=400)
 
         focus_script.completed = True
         focus_script.completed_at = timezone.now()
-        focus_script.post_error_rate = float(post_error_rate)
+        focus_script.post_error_rate = post_error_rate
         focus_script.save()
         return Response(FocusScriptSerializer(focus_script).data)

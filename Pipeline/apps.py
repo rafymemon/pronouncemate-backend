@@ -10,11 +10,29 @@ class PipelineConfig(AppConfig):
 
     def ready(self):
         """
-        Called once when Django server starts.
+        Called once when Django starts.
         Pre-loads all AI models into memory so first request is fast.
+
+        Preloading runs when:
+          * Django's runserver reloader child sets RUN_MAIN=true, or
+          * LOAD_MODELS=1 is set in the environment — this is the Daphne
+            path: `LOAD_MODELS=1 daphne core.asgi:application`
+            (Daphne never sets RUN_MAIN, so without LOAD_MODELS the first
+            /api/analyze/ request used to pay the full cold model load).
+        It is skipped for management-only commands (migrate, check, shell,
+        test, …) so those stay fast even with LOAD_MODELS=1 in .env.
         """
         import os
-        if os.environ.get('RUN_MAIN') != 'true' and not os.environ.get('LOAD_MODELS'):
+        import sys
+
+        load_models = os.environ.get('LOAD_MODELS', '').strip().lower() in ('1', 'true', 'yes')
+        if os.environ.get('RUN_MAIN') != 'true' and not load_models:
+            return
+        if len(sys.argv) > 1 and sys.argv[1] in {
+            'migrate', 'makemigrations', 'check', 'shell', 'test',
+            'collectstatic', 'createsuperuser', 'seed_scripts', 'showmigrations',
+        }:
+            logger.info('Pipeline: skipping model preload for management command %r', sys.argv[1])
             return
 
         try:

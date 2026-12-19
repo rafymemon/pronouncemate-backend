@@ -78,12 +78,19 @@ class PhonemeError(models.Model):
         ('omission',     'Omission'),
         ('insertion',    'Insertion'),
         ('skipped',      'Skipped Word'),
+        # Added 2026-11-14 (audit H1): the pipeline also emits these types.
+        # 'minor' = close-but-not-exact read; 'accent' = forgiven
+        # Pakistani-accent variant (kept for analytics, not a hard error).
+        ('minor',        'Minor'),
+        ('accent',       'Accent Variant'),
     ]
     session    = models.ForeignKey(PracticeSession, on_delete=models.CASCADE, related_name='errors')
     word       = models.CharField(max_length=100)
     error_type = models.CharField(max_length=20, choices=ERROR_TYPES)
-    expected   = models.CharField(max_length=20, blank=True, help_text='Expected phoneme')
-    spoken     = models.CharField(max_length=20, blank=True, null=True)
+    # Widened 2026-11-14 (audit H2): phoneme lists joined with spaces
+    # exceed the old 20-char limit, so expected/spoken could never be stored.
+    expected   = models.CharField(max_length=100, blank=True, help_text='Expected phoneme')
+    spoken     = models.CharField(max_length=100, blank=True, null=True)
     severity   = models.IntegerField(default=0)
     position   = models.IntegerField(default=0, help_text='Position in phoneme sequence')
 

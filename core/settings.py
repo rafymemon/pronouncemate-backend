@@ -7,14 +7,45 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / '.env')  # Load variables from .env (project root, next to manage.py)
 
+
+def _int_env(name, default):
+    """Parse an int env var without crashing on an empty/garbage value."""
+    raw = os.getenv(name, '')
+    if raw is None or str(raw).strip() == '':
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        print(f'⚠️  SETTINGS: {name}={raw!r} is not a valid integer — using {default}.')
+        return default
+
 # ── Security ───────────────────────────────────────────────────
 SECRET_KEY = os.getenv('SECRET_KEY', 'fallback-insecure-key')
 DEBUG = os.getenv('DEBUG', 'True') == 'True'
-ALLOWED_HOSTS = ['*']
+# Local dev default is permissive (Flutter on emulator/LAN needs it);
+# set ALLOWED_HOSTS in .env for anything shared. Never deploy with '*'.
+_allowed = os.getenv('ALLOWED_HOSTS', '').strip()
+if _allowed:
+    ALLOWED_HOSTS = [h.strip() for h in _allowed.split(',') if h.strip()]
+elif DEBUG:
+    ALLOWED_HOSTS = ['*']
+else:
+    ALLOWED_HOSTS = ['localhost', '127.0.0.1']
 
 # OTP hashes are keyed with SECRET_KEY, so never run production on the fallback.
 if not DEBUG and SECRET_KEY == 'fallback-insecure-key':
     raise RuntimeError('Set SECRET_KEY in the environment when DEBUG is False.')
+if DEBUG:
+    if SECRET_KEY == 'fallback-insecure-key':
+        print('⚠️  SECURITY: using the public fallback SECRET_KEY with DEBUG=True. '
+              'Local dev only — set a real SECRET_KEY in .env before sharing or deploying.')
+    if ALLOWED_HOSTS == ['*']:
+        print('⚠️  SECURITY: ALLOWED_HOSTS=["*"] with DEBUG=True. Local dev only.')
+
+# Upload limits (audit H11): audio for /api/analyze/ is capped in the view
+# at 10 MB (≈300 s of 16 kHz mono WAV, the pipeline's own duration limit).
+DATA_UPLOAD_MAX_MEMORY_SIZE = 25 * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = 25 * 1024 * 1024
 
 # ── Installed Apps ─────────────────────────────────────────────
 
@@ -109,7 +140,8 @@ CORS_ALLOW_ALL_ORIGINS = DEBUG  # Allow all origins in development
 #   EMAIL_HOST_PASSWORD=<16-character Google App Password>
 # Without them, emails are only PRINTED in the server terminal.
 EMAIL_HOST          = os.getenv('EMAIL_HOST', 'smtp.gmail.com')
-EMAIL_PORT          = int(os.getenv('EMAIL_PORT', '587'))
+# Crash-proof: an empty EMAIL_PORT= in .env used to raise ValueError at import.
+EMAIL_PORT          = _int_env('EMAIL_PORT', 587)
 EMAIL_USE_TLS       = os.getenv('EMAIL_USE_TLS', 'True') == 'True'
 EMAIL_HOST_USER     = os.getenv('EMAIL_HOST_USER', '').strip()
 EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '').replace(' ', '')  # Google shows it with spaces

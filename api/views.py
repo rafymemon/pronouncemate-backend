@@ -1,5 +1,7 @@
 # api/views.py
-import os, tempfile, logging, json, uuid
+import os, shutil, tempfile, logging, json, uuid
+from django.db import transaction
+from django.db.models import Q
 from rest_framework.views      import APIView
 from rest_framework.response   import Response
 from rest_framework.parsers    import MultiPartParser, JSONParser
@@ -67,8 +69,13 @@ class AnalyzeView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes     = [MultiPartParser]
 
+    # Max audio upload: 10 MB ≈ 300 s of 16 kHz mono WAV, the pipeline's
+    # own duration limit (Pipeline/pipeline.py). Larger files are rejected
+    # before any temp-file write or model work (audit H11).
+    MAX_AUDIO_BYTES = 10 * 1024 * 1024
+    ALLOWED_AUDIO_EXTS = {'.wav', '.mp3', '.m4a', '.webm', '.ogg', '.flac'}
+
     def post(self, request):
-        print("🚨 FLUTTER SENT THIS DATA:", request.data)
         script_text = request.data.get('script_text', '').strip()
         script_id   = request.data.get('script_id')  # ← ADDED: Get script_id from Flutter
         audio_file  = request.FILES.get('audio')
@@ -79,6 +86,15 @@ class AnalyzeView(APIView):
             return Response({'error': 'audio file is required'}, status=400)
         if len(script_text.split()) < 2:
             return Response({'error': 'Script must have at least 2 words'}, status=400)
+        if audio_file.size and audio_file.size > self.MAX_AUDIO_BYTES:
+            return Response(
+                {'error': 'Audio file too large (max 10 MB)'}, status=400)
+        _ext = os.path.splitext(getattr(audio_file, 'name', '') or '')[1].lower()
+        if _ext and _ext not in self.ALLOWED_AUDIO_EXTS:
+            return Response(
+                {'error': f'Unsupported audio type {_ext!r}. '
+                          f'Supported: {sorted(self.ALLOWED_AUDIO_EXTS)}'},
+                status=400)
 
         ext = '.wav'
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
@@ -101,7 +117,9 @@ class AnalyzeView(APIView):
             
             recording_filename = f'rec_{request.user.id}_{uuid.uuid4().hex[:12]}.wav'
             recording_path = os.path.join(recordings_dir, recording_filename)
-            os.rename(tmp_path, recording_path)
+            # shutil.move, not os.rename: /tmp and MEDIA_ROOT may be on
+            # different filesystems (os.rename raises Errno 18 there).
+            shutil.move(tmp_path, recording_path)
             
             recording_url = f'/media/recordings/{recording_filename}'
             result['recording_url'] = recording_url
@@ -119,42 +137,73 @@ class AnalyzeView(APIView):
             result['mistake_summary'] = mistake_summary
 
             # ── FIX: Handle script_id properly ──────────────────────
+            # Ownership check (audit H8 / IDOR): a caller may only attach
+            # their own uploaded script or a built-in one. A foreign
+            # script is rejected; a missing id keeps the old behaviour
+            # (log + save without a script) so stale Flutter ids don't 400.
             script = None
             if script_id:
                 try:
-                    script = Script.objects.get(id=int(script_id))
-                except (Script.DoesNotExist, ValueError):
+                    script_id_int = int(script_id)
+                except (TypeError, ValueError):
+                    return Response({'error': 'Invalid script_id'}, status=400)
+                script = Script.objects.filter(
+                    Q(id=script_id_int),
+                    Q(uploaded_by=request.user) | Q(is_builtin=True),
+                ).first()
+                if script is None:
+                    if Script.objects.filter(id=script_id_int).exists():
+                        return Response(
+                            {'error': 'Script not found or not accessible'},
+                            status=400)
                     logger.warning(f'Script {script_id} not found, saving without script')
-                    script = None
 
-            session = PracticeSession.objects.create(
-                user          = request.user,
-                script        = script,  # ← FIXED: Can be null now
-                transcript    = ' '.join(result.get('transcript', [])),
-                accuracy      = result['score'],
-                grade         = result['grade'],
-                grade_label   = result['grade_label'],
-                severity_total= result.get('stats', {}).get('severity_total', 0),
-                total_words   = result.get('stats', {}).get('total_words', 0),
-                flagged_words = result.get('stats', {}).get('flagged_words', 0),
-                skipped_words = result.get('stats', {}).get('skipped_words', 0),
-                result_json   = result
-            )
+            # ── Persist session + errors + profile counters atomically ──
+            # (audit H7): previously a failure mid-loop left a session row
+            # with partial errors. Hooks/notifications stay outside the
+            # transaction — they are non-fatal by design.
+            # 'minor'/'accent' are now valid PhonemeError choices (migration
+            # 0016); 'accent' words are forgiven by the pipeline but kept
+            # for analytics. expected/spoken come from the pipeline's
+            # ref/pred phonemes (audit H2), joined and truncated to the
+            # 100-char field width.
+            with transaction.atomic():
+                session = PracticeSession.objects.create(
+                    user          = request.user,
+                    script        = script,  # ← FIXED: Can be null now
+                    transcript    = ' '.join(result.get('transcript', [])),
+                    accuracy      = result['score'],
+                    grade         = result['grade'],
+                    grade_label   = result['grade_label'],
+                    severity_total= result.get('stats', {}).get('severity_total', 0),
+                    total_words   = result.get('stats', {}).get('total_words', 0),
+                    flagged_words = result.get('stats', {}).get('flagged_words', 0),
+                    skipped_words = result.get('stats', {}).get('skipped_words', 0),
+                    audio_file    = f'recordings/{recording_filename}',
+                    result_json   = result
+                )
 
-            for w in result.get('words', []):
-                if w.get('type') not in ('correct', 'inserted'):
-                    PhonemeError.objects.create(
-                        session    = session,
-                        word       = w['word'],
-                        error_type = w['type'],
-                        severity   = w.get('severity', 0)
-                    )
+                for w in result.get('words', []):
+                    if w.get('type') not in ('correct', 'inserted'):
+                        ref = w.get('ref_phonemes') or []
+                        pred = w.get('pred_phonemes') or []
+                        PhonemeError.objects.create(
+                            session    = session,
+                            word       = w['word'],
+                            error_type = w['type'],
+                            expected   = ' '.join(ref)[:100] if isinstance(ref, list) else str(ref)[:100],
+                            spoken     = ' '.join(pred)[:100] if isinstance(pred, list) else str(pred)[:100],
+                            severity   = w.get('severity', 0)
+                        )
 
-            profile = request.user.userprofile
-            profile.total_sessions += 1
-            if result['score'] > profile.best_score:
-                profile.best_score = result['score']
-            profile.save()
+                # get_or_create: users made via createsuperuser/admin have
+                # no UserProfile row (audit H5) — request.user.userprofile
+                # used to raise RelatedObjectDoesNotExist here.
+                profile, _ = UserProfile.objects.get_or_create(user=request.user)
+                profile.total_sessions += 1
+                if result['score'] > profile.best_score:
+                    profile.best_score = result['score']
+                profile.save()
 
             # ── Improvement Phase hooks ──────────────────────────────
             focus_script_obj = None
@@ -238,7 +287,16 @@ class PracticeScriptView(APIView):
             )
             mistake_words.append(mw)
 
-        practice_script = generate_practice_script(mistake_words, mode=mode)
+        # Unknown mode used to raise ValueError -> 500 (audit H14).
+        # Valid modes: sentences / words / minimal_pairs.
+        try:
+            practice_script = generate_practice_script(mistake_words, mode=mode)
+        except ValueError:
+            return Response(
+                {'success': False,
+                 'error': f"Unknown mode: {mode!r}. Valid modes: sentences, words, minimal_pairs"},
+                status=400
+            )
 
         return Response({
             'success': True,
@@ -433,14 +491,25 @@ class ProfileView(APIView):
         scores           = [s.accuracy for s in sessions if s.accuracy is not None]
         avg_accuracy     = round(sum(scores) / len(scores), 1) if scores else 0.0
         best_score       = round(max(scores), 1) if scores else 0.0
-        total_words      = PhonemeError.objects.filter(
-            session__user=user).count()
-        correct_words    = PhonemeError.objects.filter(
-            session__user=user, error_type='correct').count()
-
+        # Fixed (audit H4): total_words used to be the PhonemeError row
+        # count (i.e. the error count), and correct_words was always 0
+        # because AnalyzeView never creates 'correct' PhonemeError rows.
+        # total_words is now the sum of session word counts; correct_words
+        # is summed from each session's stored pipeline stats, falling back
+        # to total - flagged - skipped when stats are missing.
         words_practiced = sessions.aggregate(
             total=Sum('total_words')
         )['total'] or 0
+        total_words = words_practiced
+        correct_words = 0
+        for _s in sessions:
+            _stats = (_s.result_json or {}).get('stats') or {}
+            if 'correct_words' in _stats:
+                correct_words += int(_stats.get('correct_words') or 0)
+            else:
+                correct_words += max(
+                    0, (_s.total_words or 0) - (_s.flagged_words or 0)
+                    - (_s.skipped_words or 0))
 
         computed_level = self._compute_level(avg_accuracy, total_sessions)
         streak = self._compute_streak(user)
@@ -661,9 +730,18 @@ class ScriptUploadView(APIView):
         file    = request.FILES.get('file')
 
         if file:
+            # Cap file uploads (audit H11): no size cap before meant an
+            # unbounded file.read() into memory.
+            if file.size and file.size > 5 * 1024 * 1024:
+                return Response(
+                    {'error': 'Script file too large (max 5 MB)'}, status=400)
             filename = file.name.lower()
             if filename.endswith('.txt'):
-                content = file.read().decode('utf-8').strip()
+                try:
+                    content = file.read().decode('utf-8').strip()
+                except UnicodeDecodeError:
+                    return Response(
+                        {'error': 'Text file must be UTF-8 encoded'}, status=400)
             elif filename.endswith('.docx'):
                 content = self._read_docx(file)
             else:
@@ -683,6 +761,20 @@ class ScriptUploadView(APIView):
             return Response(
                 {'error': 'Script must have at least 5 words'}, status=400
             )
+
+        # Validate level/mode (audit H15): previously any string was saved
+        # and later broke LEVEL/MODE lookups and rotation filtering.
+        # GenerateScriptView already validates these — now this one does too.
+        if level and level not in dict(LEVEL_CHOICES):
+            return Response(
+                {'error': f'Invalid level "{level}". '
+                          f'Valid levels: {sorted(dict(LEVEL_CHOICES))}'},
+                status=400)
+        if mode not in dict(Script.MODE_CHOICES):
+            return Response(
+                {'error': f'Invalid mode "{mode}". '
+                          f'Valid modes: {sorted(dict(Script.MODE_CHOICES))}'},
+                status=400)
 
         # FIX: level is now optional. When the caller doesn't supply one
         # (the "type or paste text" dialog no longer shows a difficulty
@@ -704,9 +796,13 @@ class ScriptUploadView(APIView):
         with tempfile.NamedTemporaryFile(suffix='.docx', delete=False) as tmp:
             tmp.write(file.read())
             tmp_path = tmp.name
-        doc  = docx.Document(tmp_path)
-        text = ' '.join(p.text for p in doc.paragraphs if p.text.strip())
-        os.unlink(tmp_path)
+        try:
+            doc  = docx.Document(tmp_path)
+            text = ' '.join(p.text for p in doc.paragraphs if p.text.strip())
+        finally:
+            # Previously a docx.Document() failure leaked the temp file.
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
         return text.strip()
 
 
@@ -1101,25 +1197,11 @@ class LatestFocusScriptView(APIView):
         return Response({'focus_script': FocusScriptSerializer(focus_script).data})
 
 
-class CompleteFocusScriptView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def patch(self, request, script_id):
-        try:
-            focus_script = FocusScript.objects.get(id=script_id, user=request.user)
-        except FocusScript.DoesNotExist:
-            return Response({'error': 'Focus Script not found'}, status=404)
-
-        post_error_rate = request.data.get('post_error_rate')
-        if post_error_rate is None:
-            return Response({'error': 'post_error_rate is required'}, status=400)
-
-        focus_script.completed = True
-        focus_script.completed_at = timezone.now()
-        focus_script.post_error_rate = float(post_error_rate)
-        focus_script.save()
-
-        return Response(FocusScriptSerializer(focus_script).data)
+# NOTE (audit H12): the duplicate CompleteFocusScriptView that used to
+# live here was deleted 2026-11-14. The single live implementation is
+# api/focus_views.py:CompleteFocusScriptView, which is the one routed in
+# api/urls.py (it supports both the session_id flow and the legacy
+# post_error_rate flow). Do not re-add a copy here.
 
 
 

@@ -90,7 +90,7 @@ BOUNDARY_PASSES = 3         # max left-to-right sweeps over the utterance
 # TEMPORARY — diagnostic flag. Prints ref/pred phonemes and which code
 # path each word took. Flip to True when validating this change; leave
 # False otherwise.
-DEBUG_DETECTION = True
+DEBUG_DETECTION = False
 
 
 # ── Phoneme canonicalization (acoustic / IPA branch ONLY) ─────
