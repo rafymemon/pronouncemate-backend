@@ -10,3 +10,7 @@ media/
 .DS_Store
 *.sqlite3
 sessions/
+staticfiles/
+*.log
+*.wav
+db.sqlite3

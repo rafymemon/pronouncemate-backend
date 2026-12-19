@@ -75,7 +75,7 @@ requests==2.32.3
 safetensors==0.8.0
 scikit-learn==1.9.0
 scipy==1.13.1
-setuptools==82.0.1
+setuptools<81  # phonemizer 3.2.1 needs pkg_resources (removed in setuptools>=81)
 six==1.17.0
 soundfile==0.12.1
 soxr==1.1.0
